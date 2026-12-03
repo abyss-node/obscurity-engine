@@ -989,6 +989,254 @@ mod integration_tests {
         );
     }
 
+    // ── Last.fm Pro wall (error 33) is reported honestly ────────────────────
+    // Since 2026-12-01 every Last.fm data read answers `{"error":33,"message":
+    // "Pro Required"}`. These pin that the server says so (503 + a stable
+    // `error_code`) instead of returning an empty 200 "No listening history"
+    // or leaking the raw "Error 33" text in a 500.
+
+    /// Start a mock Last.fm that answers every request with `status` + `body`.
+    async fn mock_lastfm(status: StatusCode, body: serde_json::Value) -> MockLastfmBase {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock = Router::new().route(
+            "/",
+            get(move || {
+                let body = body.clone();
+                async move { (status, axum::Json(body)) }
+            }),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, mock).await.unwrap();
+        });
+        MockLastfmBase::set(addr)
+    }
+
+    fn pro_wall_body() -> serde_json::Value {
+        serde_json::json!({ "error": 33, "message": "Pro Required" })
+    }
+
+    fn get_req(uri: &str) -> Request<Body> {
+        Request::builder().uri(uri).body(Body::empty()).unwrap()
+    }
+
+    fn assert_pro_wall_error(status: StatusCode, json: &serde_json::Value, what: &str) {
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{what}: {json}");
+        assert_eq!(json["error_code"], "lastfm_pro_required", "{what}: {json}");
+        assert_eq!(json["code"], 503, "{what}: {json}");
+        let msg = json["error"].as_str().unwrap_or("");
+        assert_eq!(msg, crate::lastfm::PRO_REQUIRED_MESSAGE, "{what}");
+        assert!(msg.contains("Pro subscription"), "{what}: {msg}");
+        for leak in ["Error 33", "33", "Pro Required", "No listening history", "Discovery failed", "permanent"] {
+            assert!(!msg.contains(leak), "{what}: message leaks {leak:?}: {msg}");
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_pro_wall_is_503_for_every_period() {
+        let _base = mock_lastfm(StatusCode::OK, pro_wall_body()).await;
+        for period in ["blend", "7day", "overall", "ytd"] {
+            let (status, json) = status_of(
+                build_router(no_db_state()),
+                get_req(&format!("/api/discovery?username=someone&period={period}")),
+            )
+            .await;
+            assert_pro_wall_error(status, &json, period);
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_pro_wall_under_http_403_is_the_same_503() {
+        // Last.fm serves app errors under a 4xx status too (see get_with_retry).
+        let _base = mock_lastfm(StatusCode::FORBIDDEN, pro_wall_body()).await;
+        for period in ["blend", "1month"] {
+            let (status, json) = status_of(
+                build_router(no_db_state()),
+                get_req(&format!("/api/discovery?username=someone&period={period}")),
+            )
+            .await;
+            assert_pro_wall_error(status, &json, period);
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_pro_wall_with_custom_key_is_503_too() {
+        let _base = mock_lastfm(StatusCode::OK, pro_wall_body()).await;
+        for period in ["blend", "7day"] {
+            let (status, json) = status_of(
+                build_router(no_db_state()),
+                get_req(&format!("/api/discovery?username=someone&period={period}&api_key=abcdef0123456789abcdef0123456789")),
+            )
+            .await;
+            assert_pro_wall_error(status, &json, period);
+        }
+    }
+
+    #[tokio::test]
+    async fn tracks_pro_wall_is_503() {
+        let _base = mock_lastfm(StatusCode::OK, pro_wall_body()).await;
+        for period in ["blend", "7day"] {
+            let (status, json) = status_of(
+                build_router(no_db_state()),
+                get_req(&format!("/api/discovery/tracks?username=someone&period={period}")),
+            )
+            .await;
+            assert_pro_wall_error(status, &json, period);
+        }
+    }
+
+    #[tokio::test]
+    async fn blend_with_every_window_refused_for_another_reason_is_503_upstream_unavailable() {
+        // Error 10 (invalid API key) is permanent, not the Pro wall: the blend
+        // path skips each window, ends with no seeds, and must not call that
+        // "no listening history".
+        let _base = mock_lastfm(
+            StatusCode::OK,
+            serde_json::json!({ "error": 10, "message": "Invalid API key - You must be granted a valid key by last.fm" }),
+        )
+        .await;
+        let (status, json) = status_of(
+            build_router(no_db_state()),
+            get_req("/api/discovery?username=someone&period=blend"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{json}");
+        assert_eq!(json["error_code"], "upstream_unavailable");
+        let msg = json["error"].as_str().unwrap_or("");
+        assert_eq!(msg, crate::lastfm::UPSTREAM_UNAVAILABLE_MESSAGE);
+        assert!(!msg.contains("Invalid API key"), "must not echo the raw upstream text: {msg}");
+    }
+
+    #[tokio::test]
+    async fn genuinely_empty_history_is_still_a_200_with_the_empty_message() {
+        // The distinction this change exists to keep: Last.fm answered, and the
+        // user simply has nothing in the window.
+        let _base = mock_lastfm(
+            StatusCode::OK,
+            serde_json::json!({ "topartists": { "artist": [], "@attr": { "user": "someone", "total": "0" } } }),
+        )
+        .await;
+        let (status, json) = status_of(
+            build_router(no_db_state()),
+            get_req("/api/discovery?username=someone&period=blend"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["artists"], serde_json::json!([]));
+        assert!(json["message"].as_str().unwrap_or("").contains("No listening history"), "{json}");
+        assert!(json.get("error_code").is_none());
+    }
+
+    #[tokio::test]
+    async fn unrelated_errors_keep_their_old_shape_without_error_code() {
+        // A 400 must not grow an `error_code` key: the field is omitted when None.
+        let (status, json) = status_of(
+            build_router(no_db_state()),
+            get_req("/api/discovery?username=x&period=blend"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(json.get("error_code").is_none(), "{json}");
+        assert_eq!(json["code"], 400);
+    }
+
+    fn post_key_req(key: &str) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri("/api/keys")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::json!({ "api_key": key }).to_string()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn key_donation_under_the_pro_wall_blames_last_fm_not_the_key() {
+        let _base = mock_lastfm(StatusCode::OK, pro_wall_body()).await;
+        let (status, json) = status_of(
+            build_router(no_db_state()),
+            post_key_req("abcdef0123456789abcdef0123456789"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{json}");
+        assert_eq!(json["ok"], false);
+        assert_eq!(json["error_code"], "lastfm_pro_required");
+        let msg = json["error"].as_str().unwrap_or("");
+        assert!(msg.contains("Pro subscription"), "{msg}");
+        assert!(!msg.contains("failed Last.fm validation"), "must not say the key is bad: {msg}");
+        assert!(!msg.contains("33"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn key_donation_with_a_genuinely_bad_key_still_says_validation_failed() {
+        let _base = mock_lastfm(
+            StatusCode::OK,
+            serde_json::json!({ "error": 10, "message": "Invalid API key" }),
+        )
+        .await;
+        let (status, json) = status_of(
+            build_router(no_db_state()),
+            post_key_req("abcdef0123456789abcdef0123456789"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["error"], "key failed Last.fm validation");
+        assert!(json.get("error_code").is_none());
+    }
+
+    #[tokio::test]
+    async fn status_reports_lastfm_upstream_degraded_after_error_33() {
+        let state = no_db_state();
+        let (_s, before) = status_of(build_router(Arc::clone(&state)), get_req("/api/status")).await;
+        assert_eq!(before["lastfm_upstream"], "unknown", "no call yet: {before}");
+        assert!(before["lastfm_upstream_reason"].is_null());
+
+        let _base = mock_lastfm(StatusCode::OK, pro_wall_body()).await;
+        let (s, _) = status_of(
+            build_router(Arc::clone(&state)),
+            get_req("/api/discovery?username=someone&period=7day"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+
+        let (status, after) = status_of(build_router(Arc::clone(&state)), get_req("/api/status")).await;
+        assert_eq!(status, StatusCode::OK, "the status endpoint itself stays 200");
+        assert_eq!(after["lastfm_upstream"], "degraded", "{after}");
+        assert_eq!(after["lastfm_upstream_reason"], "pro_required");
+    }
+
+    #[tokio::test]
+    async fn upstream_state_follows_the_last_response() {
+        use crate::lastfm::{TimePeriod, UpstreamState};
+        let client = crate::lastfm::LastfmClient::new("k".into());
+        assert_eq!(client.upstream_state(), UpstreamState::Unknown);
+
+        {
+            let _base = mock_lastfm(StatusCode::OK, pro_wall_body()).await;
+            let err = client.fetch_user_top_artists("someone", 5, TimePeriod::SevenDay).await.unwrap_err();
+            assert_eq!(
+                crate::lastfm::lastfm_unavailable(err.as_ref()),
+                Some(&crate::lastfm::LastfmUnavailable::ProRequired)
+            );
+            assert_eq!(client.upstream_state(), UpstreamState::ProRequired);
+        }
+        {
+            // An unrelated app error (6 = user not found) is no evidence either way.
+            let _base = mock_lastfm(StatusCode::OK, serde_json::json!({ "error": 6, "message": "User not found" })).await;
+            let _ = client.fetch_user_top_artists("someone", 5, TimePeriod::SevenDay).await;
+            assert_eq!(client.upstream_state(), UpstreamState::ProRequired);
+        }
+        {
+            // The wall lifting: a clean success clears it.
+            let _base = mock_lastfm(
+                StatusCode::OK,
+                serde_json::json!({ "topartists": { "artist": [], "@attr": { "total": "0" } } }),
+            )
+            .await;
+            client.fetch_user_top_artists("someone", 5, TimePeriod::SevenDay).await.unwrap();
+            assert_eq!(client.upstream_state(), UpstreamState::Ok);
+        }
+    }
+
     #[tokio::test]
     async fn events_malformed_body_is_400() {
         let app = build_router(no_db_state());

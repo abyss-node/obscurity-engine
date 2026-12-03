@@ -35,7 +35,7 @@ const VALID_TARGETS: &[&str] = &["lastfm", "spotify", "bandcamp", "thisis"];
 fn envelope(code: StatusCode, msg: &str) -> Response {
     (
         code,
-        Json(ErrorResponse { error: msg.to_string(), code: code.as_u16() }),
+        Json(ErrorResponse { error: msg.to_string(), code: code.as_u16(), error_code: None }),
     )
         .into_response()
 }
@@ -421,6 +421,15 @@ pub async fn status_handler(State(state): State<Arc<AppState>>) -> Response {
         Some(_) => "ok",
     };
     let lastfm_auth = if state.lastfm_secret.is_some() { "ok" } else { "disabled" };
+    // lastfm_upstream: what the most recent real Last.fm response said. "degraded"
+    // (reason "pro_required") after an error-33 body, "ok" after a clean success,
+    // "unknown" before any call has completed. Read from client state; no Last.fm
+    // request is made from here, so this endpoint stays a cheap, local read.
+    let (lastfm_upstream, lastfm_upstream_reason) = match state.client.upstream_state() {
+        crate::lastfm::UpstreamState::Unknown => ("unknown", None),
+        crate::lastfm::UpstreamState::Ok => ("ok", None),
+        crate::lastfm::UpstreamState::ProRequired => ("degraded", Some("pro_required")),
+    };
     // listenbrainz: disabled (source=lastfm) / ok (blend arm live) / error (blend
     // arm selected but LB currently failing). Reflects the client health flag,
     // which is set by real discovery calls — no LB request is made from here.
@@ -441,6 +450,8 @@ pub async fn status_handler(State(state): State<Arc<AppState>>) -> Response {
             "spotify": spotify,
             "deezer": deezer,
             "lastfm_auth": lastfm_auth,
+            "lastfm_upstream": lastfm_upstream,
+            "lastfm_upstream_reason": lastfm_upstream_reason,
             "listenbrainz": listenbrainz,
             "musicbrainz": crate::artist_meta::status_str(&state),
             "key_pool": { "keys": state.client.key_count() },

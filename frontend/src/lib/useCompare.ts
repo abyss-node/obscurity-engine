@@ -58,11 +58,13 @@ export function useCompare() {
 
       if (!response.ok) {
         let detail: string | null = null;
+        let errorCode: string | null = null;
         try {
           const body = await response.json();
           if (body?.error) detail = String(body.error);
+          if (typeof body?.error_code === "string") errorCode = body.error_code;
         } catch { /* non-JSON */ }
-        setError(classifyDiscoveryError(response.status, detail));
+        setError(classifyDiscoveryError(response.status, detail, errorCode));
         setStatus("error");
         return;
       }

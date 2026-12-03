@@ -23,6 +23,12 @@ export const TIMEOUT_ERROR =
 export const NETWORK_ERROR =
   "[ERR] SONAR_FAILURE — Couldn't reach the discovery service. It may be starting up or blocked; retry in a moment.";
 
+/** Stable backend `error_code` values for "Last.fm refuses us", mapped to the `[ERR]` tag. */
+const UPSTREAM_ERROR_CODES: ReadonlyMap<string, string> = new Map([
+  ["lastfm_pro_required", "LASTFM_PRO_REQUIRED"],
+  ["upstream_unavailable", "UPSTREAM_UNAVAILABLE"],
+]);
+
 /**
  * Classify a non-OK `/api/discovery*` response into the app's `[ERR] CODE —
  * message` copy. `detail` is the already-extracted `body.error` string when
@@ -34,10 +40,25 @@ export const NETWORK_ERROR =
  *
  * `status` is the HTTP status code; when `detail` is `null`, "HTTP <status>"
  * is used as the generic detail text, exactly as the original inline logic did.
+ *
+ * `errorCode` is the body's optional stable `error_code`. The two upstream
+ * codes below are checked first and show the server's own message verbatim:
+ * it is already user-facing prose, and the `busy` heuristic further down would
+ * otherwise match its word "unavailable" and relabel a Last.fm Pro requirement
+ * as a transient rate limit.
  */
-export function classifyDiscoveryError(status: number, detail: string | null): string {
+export function classifyDiscoveryError(
+  status: number,
+  detail: string | null,
+  errorCode: string | null = null,
+): string {
   const hasAppErrorDetail = detail !== null;
   const resolvedDetail = detail ?? `HTTP ${status}`;
+
+  const upstreamTag = errorCode !== null ? UPSTREAM_ERROR_CODES.get(errorCode) : undefined;
+  if (upstreamTag && hasAppErrorDetail) {
+    return `[ERR] ${upstreamTag} — ${resolvedDetail}`;
+  }
 
   // The backend's only 404 on this endpoint is "no such Last.fm user" — a
   // permanent, non-retryable state. Must be checked before the busy

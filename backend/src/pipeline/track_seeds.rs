@@ -2,7 +2,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use futures::stream::{FuturesUnordered, StreamExt};
-use crate::lastfm::{LastfmClient, TimePeriod, is_user_not_found_error};
+use crate::lastfm::{LastfmClient, LastfmUnavailable, TimePeriod, is_user_not_found_error, lastfm_unavailable};
 use crate::utils::parse_period;
 
 const MAX_SEEDS: usize = 200;
@@ -52,8 +52,21 @@ async fn collect_blend(
     }
 
     let mut merged: HashMap<String, (String, String, f64)> = HashMap::new();
+    // Same verdict as the artist blend: no window answered and some were
+    // refused means Last.fm refused us, not that the history is empty.
+    let mut refused: Option<LastfmUnavailable> = None;
+    let mut windows_ok = 0usize;
     while let Some(task_result) = futures.next().await {
+        if let Ok((Err(e), _)) = &task_result {
+            if !is_user_not_found_error(e.as_ref()) {
+                refused = Some(LastfmUnavailable::merge(
+                    refused.take(),
+                    LastfmUnavailable::from_window_error(e.as_ref()),
+                ));
+            }
+        }
         if let Ok((Ok(response), factor)) = task_result {
+            windows_ok += 1;
             for track in response.toptracks.track.into_iter() {
                 let plays = track.playcount.as_ref()
                     .and_then(|p| p.parse::<f64>().ok())
@@ -66,6 +79,11 @@ async fn collect_blend(
         }
     }
 
+    if merged.is_empty() && windows_ok == 0 {
+        if let Some(refused) = refused {
+            return Err(Box::new(refused));
+        }
+    }
     build_seeds(merged)
 }
 
@@ -83,7 +101,7 @@ async fn collect_single(
             // terms — propagate it unchanged (preserving downcastability) so
             // the handler can surface a 404 instead of folding it into the
             // generic "Failed to fetch..." string every other error gets.
-            if is_user_not_found_error(e.as_ref()) {
+            if is_user_not_found_error(e.as_ref()) || lastfm_unavailable(e.as_ref()).is_some() {
                 e
             } else {
                 format!("Failed to fetch top tracks: {}", e).into()

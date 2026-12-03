@@ -44,4 +44,13 @@ describe("ErrorState — code-aware header and copy", () => {
     expect(screen.getByText("[ERR] REQUEST_FAILED")).toBeInTheDocument();
     expect(screen.getByText("Some untagged error message")).toBeInTheDocument();
   });
+
+  it("renders the Last.fm Pro requirement under its own header, with the full message", () => {
+    const message =
+      "Last.fm now requires a paid Pro subscription for API access, so discovery is temporarily unavailable. Nothing is wrong with your username or your listening history.";
+    render(<ErrorState error={`[ERR] LASTFM_PRO_REQUIRED — ${message}`} onRetry={vi.fn()} />);
+    expect(screen.getByText("[ERR] LASTFM_PRO_REQUIRED")).toBeInTheDocument();
+    expect(screen.getByText(message)).toBeInTheDocument();
+    expect(screen.queryByText(/time range/i)).toBeNull();
+  });
 });

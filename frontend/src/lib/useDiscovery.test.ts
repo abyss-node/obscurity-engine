@@ -145,6 +145,33 @@ describe("useDiscovery — error classification", () => {
   });
 });
 
+// Last.fm Pro wall: a 503 carrying `error_code: "lastfm_pro_required"` must
+// surface the server's message under its own [ERR] tag, never the "no listening
+// history / try a different time range" copy and never the rate-limit copy.
+describe("useDiscovery — Last.fm Pro wall", () => {
+  it("maps a 503 lastfm_pro_required body to LASTFM_PRO_REQUIRED with the server message", async () => {
+    const message =
+      "Last.fm now requires a paid Pro subscription for API access, so discovery is temporarily unavailable. Nothing is wrong with your username or your listening history.";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 503,
+        json: async () => ({ error: message, code: 503, error_code: "lastfm_pro_required" }),
+      })
+    );
+
+    const { result } = renderHook(() =>
+      useDiscovery("someone", "blend", "balanced", "artists", "", noop)
+    );
+
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    expect(result.current.error).toBe(`[ERR] LASTFM_PRO_REQUIRED — ${message}`);
+    expect(result.current.error).not.toMatch(/rate-limiting|time range|no listening history/i);
+  });
+});
+
 // Tracks-mode fast-follow (mirrors the F3 artists fix on the backend —
 // backend/src/lastfm.rs fetch_user_top_tracks + handlers.rs
 // track_discovery_handler now surface the same 404/USER_NOT_FOUND for a

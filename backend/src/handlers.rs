@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::api;
 use crate::cache;
-use crate::lastfm::{is_user_not_found_error, LastfmClient};
+use crate::lastfm::{is_user_not_found_error, lastfm_unavailable, LastfmClient, LastfmUnavailable};
 use crate::models::{self, DiscoveryResponseItem};
 use crate::deezer::VetoConfig;
 use crate::split_veto::{SplitConfig, SplitSwitches};
@@ -82,6 +82,21 @@ struct CachedRun {
     reserve: Vec<DiscoveryResponseItem>,
 }
 
+/// A 503 for "Last.fm is refusing us" (the Pro wall, or every window refused),
+/// carrying a stable `error_code` and prose that never echoes the upstream text.
+fn unavailable_response(
+    err: &(dyn std::error::Error + Send + Sync + 'static),
+) -> (StatusCode, Json<models::ErrorResponse>) {
+    eprintln!("Discovery blocked upstream: {}", err);
+    let blocked = lastfm_unavailable(err)
+        .cloned()
+        .unwrap_or_else(|| LastfmUnavailable::Other(err.to_string()));
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(models::ErrorResponse::coded(503, blocked.code(), blocked.user_message())),
+    )
+}
+
 type ApiResult = Result<Json<models::DiscoveryResponse>, (StatusCode, Json<models::ErrorResponse>)>;
 
 pub async fn discovery_handler(
@@ -96,6 +111,7 @@ pub async fn discovery_handler(
             Json(models::ErrorResponse {
                 error: "Invalid username. Must be 2-15 alphanumeric, hyphen, or underscore characters.".into(),
                 code: 400,
+                error_code: None,
             }),
         ));
     }
@@ -106,6 +122,7 @@ pub async fn discovery_handler(
             Json(models::ErrorResponse {
                 error: format!("Invalid period. Must be one of: {}.", ARTIST_PERIODS.join(", ")),
                 code: 400,
+                error_code: None,
             }),
         ));
     }
@@ -155,10 +172,12 @@ pub async fn discovery_handler(
             Err(e) if e.to_string().contains("No listening history") => {
                 Ok(Json(empty_discovery_response()))
             }
+            Err(e) if lastfm_unavailable(e.as_ref()).is_some() => Err(unavailable_response(e.as_ref())),
             Err(e) if is_user_not_found_error(e.as_ref()) => {
                 Err((StatusCode::NOT_FOUND, Json(models::ErrorResponse {
                     error: format!("Last.fm user \"{}\" not found. Check the spelling.", username_for_err),
                     code: 404,
+                    error_code: None,
                 })))
             }
             Err(e) => {
@@ -166,6 +185,7 @@ pub async fn discovery_handler(
                 Err((StatusCode::INTERNAL_SERVER_ERROR, Json(models::ErrorResponse {
                     error: format!("Discovery failed: {}", e),
                     code: 500,
+                    error_code: None,
                 })))
             }
         };
@@ -240,10 +260,12 @@ pub async fn discovery_handler(
         Err(e) if e.to_string().contains("No listening history") => {
             Ok(Json(empty_discovery_response()))
         }
+        Err(e) if lastfm_unavailable(e.as_ref()).is_some() => Err(unavailable_response(e.as_ref())),
         Err(e) if is_user_not_found_error(e.as_ref()) => {
             Err((StatusCode::NOT_FOUND, Json(models::ErrorResponse {
                 error: format!("Last.fm user \"{}\" not found. Check the spelling.", query.username),
                 code: 404,
+                error_code: None,
             })))
         }
         Err(e) => {
@@ -251,6 +273,7 @@ pub async fn discovery_handler(
             Err((StatusCode::INTERNAL_SERVER_ERROR, Json(models::ErrorResponse {
                 error: format!("Discovery failed: {}", e),
                 code: 500,
+                error_code: None,
             })))
         }
     }
@@ -364,6 +387,7 @@ pub async fn track_discovery_handler(
             Json(models::ErrorResponse {
                 error: "Invalid username.".into(),
                 code: 400,
+                error_code: None,
             }),
         ));
     }
@@ -374,6 +398,7 @@ pub async fn track_discovery_handler(
             Json(models::ErrorResponse {
                 error: format!("Invalid period. Must be one of: {}.", TRACK_PERIODS.join(", ")),
                 code: 400,
+                error_code: None,
             }),
         ));
     }
@@ -409,10 +434,12 @@ pub async fn track_discovery_handler(
             {
                 Ok(Json(empty_track_discovery_response()))
             }
+            Err(e) if lastfm_unavailable(e.as_ref()).is_some() => Err(unavailable_response(e.as_ref())),
             Err(e) if is_user_not_found_error(e.as_ref()) => {
                 Err((StatusCode::NOT_FOUND, Json(models::ErrorResponse {
                     error: format!("Last.fm user \"{}\" not found. Check the spelling.", username_for_err),
                     code: 404,
+                    error_code: None,
                 })))
             }
             Err(e) => {
@@ -420,6 +447,7 @@ pub async fn track_discovery_handler(
                 Err((StatusCode::INTERNAL_SERVER_ERROR, Json(models::ErrorResponse {
                     error: format!("Track discovery failed: {}", e),
                     code: 500,
+                    error_code: None,
                 })))
             }
         }
@@ -432,10 +460,12 @@ pub async fn track_discovery_handler(
             {
                 Ok(Json(empty_track_discovery_response()))
             }
+            Err(e) if lastfm_unavailable(e.as_ref()).is_some() => Err(unavailable_response(e.as_ref())),
             Err(e) if is_user_not_found_error(e.as_ref()) => {
                 Err((StatusCode::NOT_FOUND, Json(models::ErrorResponse {
                     error: format!("Last.fm user \"{}\" not found. Check the spelling.", username_for_err),
                     code: 404,
+                    error_code: None,
                 })))
             }
             Err(e) => {
@@ -443,6 +473,7 @@ pub async fn track_discovery_handler(
                 Err((StatusCode::INTERNAL_SERVER_ERROR, Json(models::ErrorResponse {
                     error: format!("Track discovery failed: {}", e),
                     code: 500,
+                    error_code: None,
                 })))
             }
         }
@@ -474,14 +505,14 @@ pub async fn spotify_track_handler(
     let Some(spotify) = &state.spotify else {
         return (
             StatusCode::NOT_FOUND,
-            Json(models::ErrorResponse { error: "Spotify not configured".into(), code: 404 }),
+            Json(models::ErrorResponse { error: "Spotify not configured".into(), code: 404, error_code: None }),
         ).into_response();
     };
     match spotify.lookup_track(&query.artist, &query.track).await {
         Some(info) => Json(info).into_response(),
         None => (
             StatusCode::NOT_FOUND,
-            Json(models::ErrorResponse { error: "Track not found on Spotify".into(), code: 404 }),
+            Json(models::ErrorResponse { error: "Track not found on Spotify".into(), code: 404, error_code: None }),
         ).into_response(),
     }
 }
@@ -493,6 +524,9 @@ pub async fn spotify_track_handler(
 pub(crate) struct ContributeBody {
     api_key: String,
 }
+
+/// Copy for a key donation the Pro wall stopped us from checking.
+const KEY_PROBE_BLOCKED_MESSAGE: &str = "We could not check this key: Last.fm now requires a paid Pro subscription for API access, so every key is being rejected right now. Your key is not necessarily bad. Please try again later.";
 
 pub async fn contribute_key_handler(
     State(state): State<Arc<AppState>>,
@@ -508,7 +542,19 @@ pub async fn contribute_key_handler(
     }
     // Validate with a cheap real call before trusting it in the pool.
     let probe = LastfmClient::new(key.clone());
-    if probe.fetch_similar_artists("Radiohead", 1).await.is_err() {
+    if let Err(e) = probe.fetch_similar_artists("Radiohead", 1).await {
+        // The Pro wall rejects every key, good or bad, so it says nothing about
+        // this one. Report it as the upstream's refusal, not the key's fault.
+        if let Some(blocked) = lastfm_unavailable(e.as_ref()) {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": KEY_PROBE_BLOCKED_MESSAGE,
+                    "error_code": blocked.code(),
+                })),
+            );
+        }
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "ok": false, "error": "key failed Last.fm validation" })),

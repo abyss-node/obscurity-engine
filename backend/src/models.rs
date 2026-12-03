@@ -28,6 +28,18 @@ pub struct DiscoveryResponse {
 pub struct ErrorResponse {
     pub error: String,
     pub code: u16,
+    /// Stable symbolic code a client can branch on (`lastfm_pro_required`,
+    /// `upstream_unavailable`). OMITTED from the JSON when `None`, so every
+    /// pre-existing error body keeps its exact shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+}
+
+impl ErrorResponse {
+    /// An error body carrying a symbolic `error_code`.
+    pub fn coded(status: u16, error_code: &str, error: impl Into<String>) -> Self {
+        ErrorResponse { error: error.into(), code: status, error_code: Some(error_code.to_string()) }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

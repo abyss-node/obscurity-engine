@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use dashmap::DashMap;
 use std::sync::{Arc, Mutex, RwLock};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use serde_json::Value;
@@ -285,6 +285,113 @@ pub fn is_user_not_found_error(err: &(dyn std::error::Error + Send + Sync + 'sta
     err.downcast_ref::<LastfmUserNotFound>().is_some()
 }
 
+/// Last.fm application error code 33 ("Pro Required"): since 2026-12-01 every
+/// data read is refused unless the account behind the key has a paid Pro
+/// subscription.
+const LASTFM_PRO_REQUIRED: u64 = 33;
+
+/// User-facing copy for the Last.fm Pro wall. Shared by every endpoint that
+/// reports it so the wording cannot drift between them.
+pub const PRO_REQUIRED_MESSAGE: &str = "Last.fm now requires a paid Pro subscription for API access, so discovery is temporarily unavailable. Nothing is wrong with your username or your listening history.";
+
+/// User-facing copy when every Last.fm window was refused for a reason other
+/// than the Pro wall (a permanent upstream error, not an empty history).
+pub const UPSTREAM_UNAVAILABLE_MESSAGE: &str = "Last.fm is refusing our requests right now, so discovery is temporarily unavailable. Nothing is wrong with your username or your listening history; try again later.";
+
+/// Stable machine codes carried in the error envelope's `error_code` field.
+pub const CODE_PRO_REQUIRED: &str = "lastfm_pro_required";
+pub const CODE_UPSTREAM_UNAVAILABLE: &str = "upstream_unavailable";
+
+/// Last.fm cannot serve discovery at all right now, as opposed to "this user
+/// has no history" or "this user does not exist". Downcastable like
+/// `LastfmUserNotFound` so the HTTP handler can answer 503 with a stable code
+/// instead of an empty 200 or a raw upstream string in a 500.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LastfmUnavailable {
+    /// Error 33: a paid Last.fm Pro subscription is required for API access.
+    ProRequired,
+    /// Every request was refused with some other permanent upstream error.
+    Other(String),
+}
+
+impl LastfmUnavailable {
+    pub fn code(&self) -> &'static str {
+        match self {
+            LastfmUnavailable::ProRequired => CODE_PRO_REQUIRED,
+            LastfmUnavailable::Other(_) => CODE_UPSTREAM_UNAVAILABLE,
+        }
+    }
+
+    /// Prose for the user; never carries the raw upstream text.
+    pub fn user_message(&self) -> &'static str {
+        match self {
+            LastfmUnavailable::ProRequired => PRO_REQUIRED_MESSAGE,
+            LastfmUnavailable::Other(_) => UPSTREAM_UNAVAILABLE_MESSAGE,
+        }
+    }
+
+    /// Fold a window's failure into the running verdict: the Pro wall is the
+    /// more specific diagnosis, so it wins over a generic one.
+    pub fn merge(prev: Option<Self>, next: Self) -> Self {
+        match (prev, next) {
+            (Some(LastfmUnavailable::ProRequired), _) | (_, LastfmUnavailable::ProRequired) => {
+                LastfmUnavailable::ProRequired
+            }
+            (_, next) => next,
+        }
+    }
+
+    /// Classify a per-window fetch failure for the "every window failed" verdict.
+    pub fn from_window_error(err: &(dyn std::error::Error + Send + Sync + 'static)) -> Self {
+        lastfm_unavailable(err).cloned().unwrap_or_else(|| LastfmUnavailable::Other(err.to_string()))
+    }
+}
+
+impl fmt::Display for LastfmUnavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LastfmUnavailable::ProRequired => write!(f, "Last.fm requires a Pro subscription for API access"),
+            LastfmUnavailable::Other(m) => write!(f, "Last.fm refused every request: {}", m),
+        }
+    }
+}
+
+impl std::error::Error for LastfmUnavailable {}
+
+/// The `LastfmUnavailable` inside a boxed pipeline error, if that is what it is.
+pub fn lastfm_unavailable<'a>(err: &'a (dyn std::error::Error + Send + Sync + 'static)) -> Option<&'a LastfmUnavailable> {
+    err.downcast_ref::<LastfmUnavailable>()
+}
+
+/// Turn a parsed Last.fm `{"error":N}` body into the pipeline error the callers
+/// route on: 6 is "user not found", 33 is the Pro wall, anything else is an
+/// opaque string.
+fn classify_app_error(err: LastfmErrorResponse, username: &str) -> BoxError {
+    match err.error as u64 {
+        6 => Box::new(LastfmUserNotFound(username.to_string())),
+        LASTFM_PRO_REQUIRED => Box::new(LastfmUnavailable::ProRequired),
+        _ => format!("Last.fm Error {}: {}", err.error, err.message).into(),
+    }
+}
+
+/// What the last pooled-key Last.fm response said about the upstream. Stored as
+/// a `u8` in `LastfmClient::upstream` so /api/status can read it without making
+/// a Last.fm call of its own.
+const UPSTREAM_UNKNOWN: u8 = 0;
+const UPSTREAM_OK: u8 = 1;
+const UPSTREAM_PRO_REQUIRED: u8 = 2;
+
+/// Upstream health as of the most recent Last.fm response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpstreamState {
+    /// No Last.fm call has completed since boot.
+    Unknown,
+    /// The last response was a clean success.
+    Ok,
+    /// The last response was error 33.
+    ProRequired,
+}
+
 /// One key in the rotation pool, with a cooldown clock. When Last.fm rate-limits
 /// a key (Error 29) it's benched for a short window so the rotation skips it.
 struct PooledKey {
@@ -305,6 +412,10 @@ pub struct LastfmClient {
     contributed: RwLock<Vec<String>>,
     store_path: Option<PathBuf>,
     pub audit_cache: DashMap<String, (Instant, crate::models::ArtistInfoResponse)>,
+    /// `UPSTREAM_*`: set to the Pro wall by an error-33 body and cleared by the
+    /// next clean success. Other error codes and transient failures leave it
+    /// alone, since neither says whether the wall is up.
+    upstream: AtomicU8,
 }
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -365,6 +476,7 @@ impl LastfmClient {
             contributed: RwLock::new(contributed),
             store_path,
             audit_cache: DashMap::new(),
+            upstream: AtomicU8::new(UPSTREAM_UNKNOWN),
         }
     }
 
@@ -403,6 +515,24 @@ impl LastfmClient {
 
     pub fn key_count(&self) -> usize {
         self.keys.read().map(|k| k.len()).unwrap_or(0)
+    }
+
+    /// Upstream health as of the last Last.fm response this client saw.
+    pub fn upstream_state(&self) -> UpstreamState {
+        match self.upstream.load(Ordering::Relaxed) {
+            UPSTREAM_OK => UpstreamState::Ok,
+            UPSTREAM_PRO_REQUIRED => UpstreamState::ProRequired,
+            _ => UpstreamState::Unknown,
+        }
+    }
+
+    /// Record what a response body says about the Pro wall (see `upstream`).
+    fn note_body(&self, text: &str) {
+        match lastfm_error_code(text) {
+            Some(LASTFM_PRO_REQUIRED) => self.upstream.store(UPSTREAM_PRO_REQUIRED, Ordering::Relaxed),
+            None => self.upstream.store(UPSTREAM_OK, Ordering::Relaxed),
+            Some(_) => {}
+        }
     }
 
     /// Round-robin pick of a non-benched key. If every key is benched, returns
@@ -476,7 +606,10 @@ impl LastfmClient {
                                 }
                                 // permanent app error OR clean success → return body;
                                 // the caller's own error check handles permanent errors.
-                                _ => return Ok(text),
+                                _ => {
+                                    self.note_body(&text);
+                                    return Ok(text);
+                                }
                             },
                             // Body read failed mid-stream (e.g. truncated/dropped
                             // connection) — transient, back off and retry.
@@ -499,7 +632,10 @@ impl LastfmClient {
                                     if code == 29 { self.bench(&pk); }
                                     eprintln!("Last.fm error {} (HTTP {}) on attempt {} — backing off", code, status, attempt + 1);
                                 }
-                                Some(_) => return Ok(text),
+                                Some(_) => {
+                                    self.note_body(&text);
+                                    return Ok(text);
+                                }
                                 None => return Err(LastfmError::Permanent(format!("Last.fm HTTP {}", status))),
                             },
                             Err(_) => return Err(LastfmError::Permanent(format!("Last.fm HTTP {}", status))),
@@ -544,10 +680,7 @@ impl LastfmClient {
         let json: Value = serde_json::from_str(&resp_text)?;
         if json.get("error").is_some() {
             let err_msg: LastfmErrorResponse = serde_json::from_value(json)?;
-            if err_msg.error == 6 {
-                return Err(Box::new(LastfmUserNotFound(username.to_string())));
-            }
-            return Err(format!("Last.fm Error {}: {}", err_msg.error, err_msg.message).into());
+            return Err(classify_app_error(err_msg, username));
         }
         Ok(serde_json::from_str(&resp_text)?)
     }
@@ -572,10 +705,7 @@ impl LastfmClient {
         let json: Value = serde_json::from_str(&resp_text)?;
         if json.get("error").is_some() {
             let err_msg: LastfmErrorResponse = serde_json::from_value(json)?;
-            if err_msg.error == 6 {
-                return Err(Box::new(LastfmUserNotFound(username.to_string())));
-            }
-            return Err(format!("Last.fm Error {}: {}", err_msg.error, err_msg.message).into());
+            return Err(classify_app_error(err_msg, username));
         }
         Ok(serde_json::from_str(&resp_text)?)
     }
@@ -592,10 +722,7 @@ impl LastfmClient {
         let json: Value = serde_json::from_str(&resp_text)?;
         if json.get("error").is_some() {
             let err_msg: LastfmErrorResponse = serde_json::from_value(json)?;
-            if err_msg.error == 6 {
-                return Err(Box::new(LastfmUserNotFound(username.to_string())));
-            }
-            return Err(format!("Last.fm Error {}: {}", err_msg.error, err_msg.message).into());
+            return Err(classify_app_error(err_msg, username));
         }
         Ok(serde_json::from_str(&resp_text)?)
     }
@@ -610,6 +737,9 @@ impl LastfmClient {
             lastfm_api_base(), lf_enc(artist_name), self.api_key, limit
         );
         let resp_text = self.get_with_retry(&url).await?;
+        if lastfm_error_code(&resp_text) == Some(LASTFM_PRO_REQUIRED) {
+            return Err(Box::new(LastfmUnavailable::ProRequired));
+        }
         Ok(serde_json::from_str(&resp_text)?)
     }
 
@@ -752,10 +882,7 @@ impl LastfmClient {
         let json: serde_json::Value = serde_json::from_str(&resp_text)?;
         if json.get("error").is_some() {
             let err: LastfmErrorResponse = serde_json::from_value(json)?;
-            if err.error == 6 {
-                return Err(Box::new(LastfmUserNotFound(username.to_string())));
-            }
-            return Err(format!("Last.fm Error {}: {}", err.error, err.message).into());
+            return Err(classify_app_error(err, username));
         }
         Ok(serde_json::from_str(&resp_text)?)
     }

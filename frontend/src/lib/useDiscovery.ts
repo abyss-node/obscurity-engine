@@ -139,13 +139,17 @@ export function useDiscovery(
           // classifyDiscoveryError — see that function's doc comment. Passed
           // through as `detail === null` vs a string, not as a separate flag.
           let detail: string | null = null;
+          let errorCode: string | null = null;
           try {
             const body = await response.json();
             if (body?.error) {
               detail = String(body.error);
             }
+            if (typeof body?.error_code === "string") {
+              errorCode = body.error_code;
+            }
           } catch { /* non-JSON */ }
-          setError(classifyDiscoveryError(response.status, detail));
+          setError(classifyDiscoveryError(response.status, detail, errorCode));
           return;
         }
         if (mode === "tracks") {

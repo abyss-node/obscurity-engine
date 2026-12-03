@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use futures::stream::{FuturesUnordered, StreamExt};
-use crate::lastfm::{LastfmClient, TimePeriod, is_transient_error, is_user_not_found_error};
+use crate::lastfm::{LastfmClient, LastfmUnavailable, TimePeriod, is_transient_error, is_user_not_found_error, lastfm_unavailable};
 use crate::utils::parse_period;
 
 const MAX_SEEDS: usize = 100;
@@ -117,9 +117,15 @@ async fn collect_blend(
     // Track the largest @attr.total across all windows. The Overall window has the
     // most distinct artists, so its total is the lifetime distinct-artist count.
     let mut max_total: Option<u64> = None;
+    // Why windows were skipped, and whether any window answered at all. When
+    // none answered and some were refused, the seed set is empty because
+    // Last.fm refused us, not because the user has no history.
+    let mut refused: Option<LastfmUnavailable> = None;
+    let mut windows_ok = 0usize;
     while let Some(task_result) = period_futures.next().await {
         match task_result {
             Ok((Ok(response), factor)) => {
+                windows_ok += 1;
                 if let Some(attr) = response.topartists.attr.as_ref() {
                     if let Ok(total) = attr.total.parse::<u64>() {
                         max_total = Some(max_total.map_or(total, |m| m.max(total)));
@@ -143,6 +149,12 @@ async fn collect_blend(
                     return Err(format!("top-artists window fetch failed: {}", e).into());
                 }
                 eprintln!("BLEND: skipping a window (permanent error: {})", e);
+                if !is_user_not_found_error(e.as_ref()) {
+                    refused = Some(LastfmUnavailable::merge(
+                        refused.take(),
+                        LastfmUnavailable::from_window_error(e.as_ref()),
+                    ));
+                }
             }
             Err(e) => return Err(format!("top-artists window task failed: {}", e).into()),
         }
@@ -158,6 +170,11 @@ async fn collect_blend(
     sorted.truncate(MAX_SEEDS);
 
     if sorted.is_empty() {
+        if windows_ok == 0 {
+            if let Some(refused) = refused {
+                return Err(Box::new(refused));
+            }
+        }
         return Err("No listening history found for this user.".into());
     }
 
@@ -186,7 +203,7 @@ async fn collect_single(
             // terms — propagate it unchanged (preserving downcastability) so
             // the handler can surface a 404 instead of folding it into the
             // generic "Failed to fetch..." string every other error gets.
-            if is_user_not_found_error(e.as_ref()) {
+            if is_user_not_found_error(e.as_ref()) || lastfm_unavailable(e.as_ref()).is_some() {
                 e
             } else {
                 format!("Failed to fetch top artists: {}", e).into()
@@ -232,7 +249,7 @@ async fn collect_ytd(
         .fetch_user_weekly_artist_chart(username, from, to)
         .await
         .map_err(|e| {
-            if is_user_not_found_error(e.as_ref()) {
+            if is_user_not_found_error(e.as_ref()) || lastfm_unavailable(e.as_ref()).is_some() {
                 e
             } else {
                 format!("Failed to fetch weekly artist chart: {}", e).into()
@@ -318,5 +335,85 @@ mod topic_suffix_tests {
         assert_eq!(weights["Ulver"], 15.0, "10 (Topic variant) + 5 (real) merged");
         assert_eq!(weights["Acid Bath"], 3.0);
         assert_eq!(weights["Topic"], 2.0);
+    }
+}
+
+#[cfg(test)]
+mod pro_wall_tests {
+    use super::*;
+    use crate::lastfm::test_base::MockLastfmBase;
+    use axum::extract::Query;
+    use axum::routing::get;
+    use axum::Router;
+
+    /// Mock Last.fm: the 7day window answers with one artist, every other
+    /// window answers error 33.
+    async fn mock_only_7day_answers() -> MockLastfmBase {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock = Router::new().route(
+            "/",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                if q.get("period").map(String::as_str) == Some("7day") {
+                    axum::Json(serde_json::json!({
+                        "topartists": {
+                            "artist": [{ "name": "Some Band", "url": "https://www.last.fm/music/Some+Band", "playcount": "40" }],
+                            "@attr": { "user": "u", "total": "1" }
+                        }
+                    }))
+                } else {
+                    axum::Json(serde_json::json!({ "error": 33, "message": "Pro Required" }))
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, mock).await.unwrap();
+        });
+        MockLastfmBase::set(addr)
+    }
+
+    #[tokio::test]
+    async fn blend_keeps_going_when_only_some_windows_hit_the_wall() {
+        // Partial refusal is the pre-existing "skip permanent errors" behavior;
+        // only a total refusal is reported as the wall.
+        let _base = mock_only_7day_answers().await;
+        let client = Arc::new(LastfmClient::new("k".into()));
+        let seeds = collect(&client, "u", "blend").await.expect("one answering window is enough");
+        assert_eq!(seeds.names, vec!["Some Band".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn blend_where_every_window_hits_the_wall_errors_instead_of_reading_as_empty() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock = Router::new().route(
+            "/",
+            get(|| async { axum::Json(serde_json::json!({ "error": 33, "message": "Pro Required" })) }),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, mock).await.unwrap();
+        });
+        let _base = MockLastfmBase::set(addr);
+        let client = Arc::new(LastfmClient::new("k".into()));
+        let err = match collect(&client, "u", "blend").await {
+            Ok(_) => panic!("must not succeed"),
+            Err(e) => e,
+        };
+        assert_eq!(lastfm_unavailable(err.as_ref()), Some(&LastfmUnavailable::ProRequired));
+        assert!(!err.to_string().contains("No listening history"));
+    }
+
+    #[test]
+    fn pro_wall_wins_the_merged_verdict_over_a_generic_refusal() {
+        let generic = LastfmUnavailable::Other("HTTP 403".into());
+        assert_eq!(
+            LastfmUnavailable::merge(Some(generic.clone()), LastfmUnavailable::ProRequired),
+            LastfmUnavailable::ProRequired
+        );
+        assert_eq!(
+            LastfmUnavailable::merge(Some(LastfmUnavailable::ProRequired), generic.clone()),
+            LastfmUnavailable::ProRequired
+        );
+        assert_eq!(LastfmUnavailable::merge(None, generic.clone()), generic);
     }
 }

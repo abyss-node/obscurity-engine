@@ -56,6 +56,40 @@ describe("classifyDiscoveryError", () => {
     }
   });
 
+  // The Last.fm Pro wall: the backend answers 503 with a stable `error_code`
+  // and user-facing prose. The word "unavailable" in that prose must NOT trip
+  // the busy heuristic into the "rate-limiting us" copy.
+  const PRO_MESSAGE =
+    "Last.fm now requires a paid Pro subscription for API access, so discovery is temporarily unavailable. Nothing is wrong with your username or your listening history.";
+
+  it("503 + lastfm_pro_required -> LASTFM_PRO_REQUIRED with the server message, not the rate-limit copy", () => {
+    const out = classifyDiscoveryError(503, PRO_MESSAGE, "lastfm_pro_required");
+    expect(out).toBe(`[ERR] LASTFM_PRO_REQUIRED — ${PRO_MESSAGE}`);
+    expect(out).not.toMatch(/rate-limiting/i);
+    expect(out).not.toMatch(/no listening history|different time range/i);
+  });
+
+  it("503 + upstream_unavailable -> UPSTREAM_UNAVAILABLE with the server message", () => {
+    const msg = "Last.fm is refusing our requests right now, so discovery is temporarily unavailable.";
+    expect(classifyDiscoveryError(503, msg, "upstream_unavailable")).toBe(
+      `[ERR] UPSTREAM_UNAVAILABLE — ${msg}`
+    );
+  });
+
+  it("an unknown or prototype-ish error_code falls through to the ordinary classification", () => {
+    for (const code of ["something_new", "constructor", "__proto__"]) {
+      expect(classifyDiscoveryError(500, "boom", code)).toBe(
+        "[ERR] SONAR_FAILURE — The discovery service hit an error; retry in a moment. (boom)"
+      );
+    }
+  });
+
+  it("an upstream error_code with no parseable message body does not claim a diagnosis", () => {
+    expect(classifyDiscoveryError(503, null, "lastfm_pro_required")).toBe(
+      "[ERR] SONAR_FAILURE — The discovery service hit an error; retry in a moment. (HTTP 503)"
+    );
+  });
+
   // Timeout / network-level failures happen below the HTTP layer (no status
   // code exists yet) so they can't be expressed as classifyDiscoveryError(status,
   // detail) — they're exported as standalone constants instead, and every

@@ -543,7 +543,7 @@ pub async fn snapshot(state: &Arc<AppState>, names: &[String]) -> ArtistMetaResp
 
 fn bad(msg: &str) -> Response {
     let code = StatusCode::BAD_REQUEST;
-    (code, Json(ErrorResponse { error: msg.to_string(), code: code.as_u16() })).into_response()
+    (code, Json(ErrorResponse { error: msg.to_string(), code: code.as_u16(), error_code: None })).into_response()
 }
 
 /// Parse repeated `name=` params. Blank names are skipped; duplicates collapse.
@@ -582,7 +582,7 @@ pub async fn artist_meta_handler(
     let ip = crate::api::client_ip(&headers);
     if let Decision::Deny { retry_after_secs } = state.artist_meta.limiter.check(&ip) {
         let code = StatusCode::TOO_MANY_REQUESTS;
-        let mut resp = (code, Json(ErrorResponse { error: "rate limit exceeded".into(), code: code.as_u16() }))
+        let mut resp = (code, Json(ErrorResponse { error: "rate limit exceeded".into(), code: code.as_u16(), error_code: None }))
             .into_response();
         if let Ok(v) = header::HeaderValue::from_str(&retry_after_secs.to_string()) {
             resp.headers_mut().insert(header::RETRY_AFTER, v);
